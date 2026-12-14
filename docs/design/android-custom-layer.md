@@ -41,4 +41,4 @@ Android 递归索引内置交换集或用户选择的目录。导入在后台把
 
 点选通过 Mapbox 的 `pixelForCoordinate` 取得地图左上角起算的像素。只有当前相机的离屏帧就绪后，才加上纹理的对称留边，将落点对齐像素中心，由工作线程查询该帧的实际笔迹。移动相机时取消待处理的屏幕点，通过请求号丢弃过期结果。详情卡使用与桌面同源的中英文类别表，保留海图原名和原始属性。
 
-窄扇区显示依赖共享 enc SDK 的 `08c19d1` 或包含同一修复的版本。图幅归属、灯弧分层、颜色和跨幅点选由 SDK 负责。宿主仍只在 Mapbox 渲染回调合成已完成的纹理。[Mapbox CustomLayerHost 接口](https://docs.mapbox.com/android/maps/api/latest/mapbox-maps-android/com.mapbox.maps/-custom-layer-host/)
+跨幅图示依赖共享 enc SDK 的 `42ce284` 或包含相同修复的版本，其中已包含 `08c19d1` 的窄扇区修复。SDK 按标位分配符号与注记，逐个测点分配测深数字。各图幅共用文字避让表，点选跨缝笔画仍返回源单元。线面保留各自的裁剪，有效覆盖并集限制点图示和注记。宿主仅在 Mapbox 渲染回调合成已完成的纹理。[Mapbox CustomLayerHost 接口](https://docs.mapbox.com/android/maps/api/latest/mapbox-maps-android/com.mapbox.maps/-custom-layer-host/)
