@@ -3,13 +3,15 @@
 #include <GLES3/gl3.h>
 #include <android/log.h>
 #include <cpl_conv.h>
-#include <cpl_json.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <ogr_srs_api.h>
 
 #include <enc/gl/chart_quilt_layer.h>
 #include <enc/gl/map_camera.h>
+#include "android_glyphs.h"
+#include "enc_catalog.h"
+#include "enc_messages.h"
 #include "enc_surface.h"
 
 #include <algorithm>
@@ -17,9 +19,9 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <memory>
-#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -97,10 +99,18 @@ std::string jniString(JNIEnv* env, jstring input) {
     return result;
 }
 
-// 海图数据、规则和图集由工作线程持有。
+// 海图数据、规则和图集由工作线程持有，变更配色时复用已解码的单元。
 struct Resources {
-    std::shared_ptr<ChartQuiltLayer> quilt;
+    std::unique_ptr<ChartQuiltLayer> quilt;
     std::shared_ptr<const HazardSymbols> symbols;
+
+    // 位图、矢量笔色与文字颜色必须同时切换到同一套 S-52 色表。
+    void setScheme(const std::filesystem::path& directory, enc::ColorScheme scheme) {
+        if (symbols && symbols->scheme() == scheme) return;
+        auto atlas = std::make_shared<const HazardSymbols>(HazardSymbols::load(directory, scheme));
+        installAndroidGlyphs(*quilt, atlas);
+        symbols = std::move(atlas);
+    }
 };
 
 // 索引校验在导入线程完成，成功后才允许宿主切换海图目录。
@@ -123,58 +133,18 @@ enc::Catalog readCatalog(const std::string& directory, const std::string& dictio
     return catalog;
 }
 
-// 图幅清单及范围只在打开目录时序列化，渲染回调不遍历覆盖几何。
-std::string describeCatalog(const enc::Catalog& catalog) {
-    CPLJSONArray cells;
-    for (const auto& cell : catalog.cells) {
-        CPLJSONObject row;
-        row.Add("id", cell.id);
-        row.Add("usage", cell.usage);
-        row.Add("scale", cell.scale);
-        row.Add("edition", cell.edition);
-        row.Add("update", cell.update);
-        double west = std::numeric_limits<double>::infinity();
-        double east = -west, south = west, north = east;
-        std::optional<double> anchor;
-        for (const auto& area : cell.coverage) {
-            for (const auto& point : area.outer) {
-                if (!std::isfinite(point.lon) || !std::isfinite(point.lat)) continue;
-                if (!anchor) anchor = point.lon;
-                const double lon = *anchor + std::remainder(point.lon - *anchor, 360.);
-                west = std::min(west, lon);
-                east = std::max(east, lon);
-                south = std::min(south, point.lat);
-                north = std::max(north, point.lat);
-            }
-        }
-        if (anchor) {
-            CPLJSONArray bounds;
-            bounds.Add(west);
-            bounds.Add(south);
-            bounds.Add(east);
-            bounds.Add(north);
-            row.Add("bounds", bounds);
-        }
-        cells.Add(row);
-    }
-    CPLJSONObject result;
-    result.Add("cells", cells);
-    result.Add("errors", static_cast<std::uint64_t>(catalog.errors.size()));
-    return result.Format(CPLJSONObject::PrettyFormat::Plain);
-}
-
-// 参考图幅与纹理一起交付，界面只显示已经采用的拼图结果。
+// 参考图幅、安全线和错误与纹理一起交付，界面只显示已经采用的拼图结果。
 struct PublishedImage {
     EncImage image;
-    std::string reference;
+    std::string message, error;
 };
 
 // 后台使用的相机请求。序号在等待、取消和发布时遵守同一套规则。
 struct Request {
     ChartBaseView view;
     double dpi;
-    double displayWidthMm;
     std::uint64_t serial;
+    android_enc::Display display;
 };
 
 // 点选关联到真实合成的帧和界面请求，避免把过期结果返回给另一次点击。
@@ -185,6 +155,7 @@ struct PickRequest {
     double pixelRatio;
 };
 
+// 点选结果只交还给同一张纹理上的同一次点击。
 struct PickResult {
     std::uint64_t frame;
     jlong id;
@@ -196,12 +167,32 @@ class NativeLayer final {
 public:
     // 目录已校验，SDK 绘制层及图集仍等首个有效视口确定设备密度后创建。
     NativeLayer(enc::Catalog catalog, std::string symbolPath)
-        : catalogJson_(describeCatalog(catalog)), catalog_(std::move(catalog)),
+        : catalogJson_(android_enc::describeCatalog(catalog)), catalog_(std::move(catalog)),
           symbolsDirectory_(std::move(symbolPath)),
           worker_([this] { workLoop(); }) {}
 
     // 返回和当前会话对应的只读目录清单。
     const std::string& catalogJson() const { return catalogJson_; }
+
+    // 目录选择只读取不可变的单元摘要，不与海图绘制共用 GDAL 对象。
+    std::string coverage(const std::string& cellId) const {
+        const auto cell = std::find_if(catalog_.cells.begin(), catalog_.cells.end(),
+                                      [&](const auto& item) { return item.id == cellId; });
+        return cell == catalog_.cells.end() ? std::string{} : android_enc::coverageJson(*cell);
+    }
+
+    // 取消旧参数的请求。已发布的旧纹理必须留给下一次持有 EGL 上下文的回调清理。
+    void setDisplay(android_enc::Display display) {
+        std::lock_guard renderLock(renderMutex_);
+        if (display_.scheme == display.scheme && display_.settings == display.settings) return;
+        display_ = std::move(display);
+        std::lock_guard workLock(workMutex_);
+        firstDisplaySerial_ = nextSerial_ + 1;
+        requested_.reset();
+        failedView_.reset();
+        pickRequest_.reset();
+        pickResult_.reset();
+    }
 
     // 已进入 JNI 的调用持有本实例，销毁时取消准备并等待后台退出。
     ~NativeLayer() {
@@ -272,14 +263,15 @@ public:
             drawMarkers(*view, viewport, pixelRatio);
         }
 
-        const bool exact = front_ && front_->view == buffered;
+        const bool currentDisplay = front_ && front_->serial >= firstDisplaySerial_;
+        const bool exact = currentDisplay && front_->view == buffered;
         const bool wantsPick = pickId != 0 && pickX >= 0. && pickX < view->width &&
                                pickY >= 0. && pickY < view->height;
         const bool canPick = exact && front_->serial == drawnSerial_.load();
         const double widthMm = displayWidthMm > 0. && std::isfinite(displayWidthMm)
             ? displayWidthMm : viewport[2] * 25.4 / dpi;
         // 缓存外可提前补画。正在合成的旧纹理在新结果就绪前一直保留。
-        const bool refresh = !front_ || (!exact &&
+        const bool refresh = !currentDisplay || (!exact &&
             (now - lastMove_ >= 140ms || (!front_->covers(*view) && now - lastPaint_ >= 750ms)));
         if (refresh || (exact && wantsPick && !canPick)) requestFrame(buffered, dpi, widthMm);
         // 精确合成时离屏纹理只多了对称留边。按 GL 像素中心采样，排除坐标往返的浮点误差。
@@ -304,22 +296,23 @@ public:
         discardGl(false);
     }
 
-    // Qt 等上层均不参与，中文通知由 Android 宿主读取后回到主线程显示。
+    // 一次回调可能同时交付选图、点选及错误，宿主按顺序读到队列为空。
     std::string takeMessage() {
         std::lock_guard lock(messageMutex_);
-        auto result = std::move(message_);
-        message_.clear();
+        if (messages_.empty()) return {};
+        auto result = std::move(messages_.front());
+        messages_.pop_front();
         return result;
     }
 
-    // 保存最近一次有效通知，同一错误去重，避免每帧输出相同诊断。
+    // 仅针对连续重复的错误去重。每张新帧和每次点选都有独立的回执。
     void announce(std::string message, bool repeat = false) {
+        if (message.empty()) return;
         std::lock_guard lock(messageMutex_);
-        if (!repeat && message == latestMessage_) {
-            return;
-        }
-        latestMessage_ = message;
-        message_ = std::move(message);
+        if (!repeat && message == latestError_) return;
+        if (repeat) latestError_.clear();
+        else latestError_ = message;
+        messages_.push_back(std::move(message));
     }
 
 private:
@@ -331,7 +324,9 @@ private:
         if (failedView_ && *failedView_ == view) throw std::runtime_error(frameFailure_);
         if (requested_) return;
         failedView_.reset();
-        requested_ = Request{view, dpi, widthMm, ++nextSerial_};
+        requested_ = Request{view, dpi, ++nextSerial_, display_};
+        requested_->display.settings.displayPixelsPerMm = dpi / 25.4;
+        requested_->display.settings.displayWidthMm = widthMm;
         changed_.notify_one();
     }
 
@@ -343,6 +338,12 @@ private:
         }
         if (!incoming_) return;
         auto& image = incoming_->image;
+        // 改设置时已取消这份请求，跳过旧纹理的等待和发布，也不清除后续请求。
+        if (image.serial < firstDisplaySerial_) {
+            image.release();
+            incoming_.reset();
+            return;
+        }
         const GLenum status = glClientWaitSync(image.fence, 0, 0);
         if (status == GL_TIMEOUT_EXPIRED) return;
         {
@@ -360,10 +361,8 @@ private:
             if (front_) front_->release();
             front_ = std::exchange(image, EncImage{});
             lastPaint_ = now;
-            if (!reference_ || *reference_ != incoming_->reference) {
-                reference_ = incoming_->reference;
-                announce(reference_->empty() ? "当前视口无海图覆盖" : "参考图幅 " + *reference_);
-            }
+            announce(std::move(incoming_->message), true);
+            announce(std::move(incoming_->error));
         } else {
             image.release();
         }
@@ -388,25 +387,16 @@ private:
         return false;
     }
 
-    // 使用导入时校验过的索引创建拼图和图集。
-    std::shared_ptr<const Resources> loadResources(double dpi) {
-        auto atlas = std::make_shared<HazardSymbols>(
-            HazardSymbols::load(symbolsDirectory_, enc::ColorScheme::Day));
-        auto quilt = std::make_shared<ChartQuiltLayer>(std::move(catalog_), 64u * 1024u * 1024u,
-            enc::SencBuildSettings{dpi / 25.4, 2});
-        return std::make_shared<Resources>(Resources{std::move(quilt), std::move(atlas)});
-    }
-
     // 在工作线程生成可共享的海图纹理，SDK 图元和点选始终由同一线程访问。
     void workLoop() {
-        std::shared_ptr<const Resources> assets;
+        Resources assets;
         std::shared_ptr<EncWorkerContext> active;
         EncRenderTarget target;
         bool bound = false;
         bool initialized = false;
         std::uint64_t consumed = 0;
         const auto release = [&] {
-            if (initialized) assets->quilt->release();
+            if (initialized) assets.quilt->release();
             if (bound) {
                 target.release();
                 active->unbind();
@@ -444,54 +434,62 @@ private:
                 if (picked->frame == drawnSerial_.load()) {
                     std::string message;
                     try {
-                        message = pick(*assets->quilt, picked->pixel, picked->pixelRatio);
+                        message = pick(*assets.quilt, *picked);
                     } catch (const std::exception& error) {
                         message = error.what();
                     }
                     std::lock_guard lock(workMutex_);
-                    if (session_ == active) pickResult_ = PickResult{picked->frame, picked->id, std::move(message)};
+                    if (session_ == active && picked->frame >= firstDisplaySerial_) {
+                        pickResult_ = PickResult{picked->frame, picked->id, std::move(message)};
+                    }
                 }
                 continue;
             }
+            // 在 workMutex_ 下核对会话与请求序号，避免旧设置的成功或失败覆盖新请求。
+            const auto isCurrent = [&] {
+                return !stop_.load() && session_ == active && requested_ && requested_->serial == work->serial;
+            };
             try {
-                if (!assets) {
-                    assets = loadResources(work->dpi);
-                    if (!assets) break;
+                if (!assets.quilt) {
+                    assets.quilt = std::make_unique<ChartQuiltLayer>(catalog_, 64u * 1024u * 1024u,
+                        enc::SencBuildSettings{work->dpi / 25.4, 2});
                 }
                 if (!bound) {
                     active->bind();
                     bound = true;
                 }
                 if (!initialized) {
-                    assets->quilt->initialize(resolveGl, true);
+                    assets.quilt->initialize(resolveGl, true);
                     initialized = true;
                 }
-                auto frame = assets->quilt->prepare(work->view, [&] {
+                const auto cancelled = [&] {
                     std::lock_guard lock(workMutex_);
-                    return stop_.load() || session_ != active;
-                });
+                    return !isCurrent();
+                };
+                auto frame = assets.quilt->prepare(work->view, cancelled);
                 if (!frame) continue;
-                auto reference = frame->referenceCell();
                 drawnSerial_.store(0);
-                auto image = paint(target, *assets, *work, frame);
-                bool published = false;
+                assets.setScheme(symbolsDirectory_, work->display.scheme);
+                if (cancelled()) continue;
+                auto message = android_enc::frameMessage(*frame, work->display.settings, work->view.scaleDenominator);
+                auto error = frame->errors().empty() ? std::string{} : frame->errors().front();
+                auto image = paint(target, assets, *work, frame);
                 {
                     std::lock_guard lock(workMutex_);
-                    if (!stop_.load() && session_ == active) {
-                        ready_ = PublishedImage{std::exchange(image, EncImage{}), std::move(reference)};
+                    if (isCurrent()) {
+                        ready_ = PublishedImage{std::exchange(image, EncImage{}), std::move(message), std::move(error)};
                         drawnSerial_.store(work->serial);
-                        published = true;
+                        continue;
                     }
                 }
-                if (!published) image.release();
-                if (published && !frame->errors().empty()) announce(frame->errors().front());
+                image.release();
             } catch (const std::exception& failure) {
                 std::lock_guard lock(workMutex_);
-                if (!assets) {
+                if (!assets.quilt) {
                     loadFailure_ = failure.what();
                     break;
                 }
-                if (session_ == active) {
+                if (isCurrent()) {
                     failedView_ = work->view;
                     frameFailure_ = failure.what();
                     requested_.reset();
@@ -504,17 +502,10 @@ private:
     // 用和宿主相同的显示设置绘制带边缘缓冲的透明海图。
     EncImage paint(EncRenderTarget& target, const Resources& assets, const Request& work,
                    const std::shared_ptr<const ChartQuiltFrame>& frame) const {
-        enc::DepthDisplaySettings settings;
-        settings.safetyContour = 10.;
-        settings.safetyDepth = 10.;
-        settings.showSoundings = false;
-        settings.textGroups.clear();
-        settings.displayPixelsPerMm = work.dpi / 25.4;
-        settings.displayWidthMm = work.displayWidthMm;
         const Viewport viewport{0, 0, static_cast<int>(work.view.width), static_cast<int>(work.view.height)};
         return target.paint(work.view, work.serial, [&] {
             std::string error;
-            if (!assets.quilt->drawGraphics(frame, viewport, settings, enc::ColorScheme::Day,
+            if (!assets.quilt->drawGraphics(frame, viewport, work.display.settings, work.display.scheme,
                                             work.dpi, assets.symbols, nullptr, error)) {
                 throw std::runtime_error(error);
             }
@@ -560,48 +551,37 @@ private:
     }
 
     // 优先报告点选位置真实画出的对象。沉船等小符号允许少量触摸偏移。
-    std::string pick(const ChartQuiltLayer& quilt, const std::array<double, 2>& pixel, double pixelRatio) const {
-        const auto [x, y] = pixel;
-        const auto hits = quilt.featuresAt(x, y);
-        std::optional<enc::gl::QuiltFeature> result;
-        if (!hits.empty()) {
-            result = hits.front();
-        }
-        if (!result || result->feature.objectClass == "DEPARE") {
+    std::string pick(const ChartQuiltLayer& quilt, const PickRequest& request) const {
+        const auto [x, y] = request.pixel;
+        auto hits = quilt.featuresAt(x, y);
+        if (hits.empty() || hits.front().feature.objectClass == "DEPARE") {
             const std::array<std::array<int, 2>, 8> directions{{
                 {{-1, 0}}, {{1, 0}}, {{0, -1}}, {{0, 1}},
                 {{-1, -1}}, {{1, -1}}, {{-1, 1}}, {{1, 1}},
             }};
             for (const double radius : {2., 4., 6.}) {
-                bool found = false;
                 for (const auto direction : directions) {
-                    const auto nearby = quilt.featuresAt(x + direction[0] * radius * pixelRatio,
-                                                         y + direction[1] * radius * pixelRatio);
+                    const auto nearby = quilt.featuresAt(x + direction[0] * radius * request.pixelRatio,
+                                                         y + direction[1] * radius * request.pixelRatio);
                     const auto small = std::find_if(nearby.begin(), nearby.end(), [](const auto& item) {
                         return item.feature.objectClass == "WRECKS" ||
                                item.feature.objectClass == "OBSTRN" ||
                                item.feature.objectClass == "UWTROC";
                     });
                     if (small != nearby.end()) {
-                        result = *small;
-                        found = true;
-                        break;
+                        // 仅把纠偏命中的小目标提到首项，保留点击处其余命中，不重复列出同一条记录。
+                        const auto existing = std::find_if(hits.begin(), hits.end(), [&](const auto& item) {
+                            return item.cellId == small->cellId && item.feature.recordId == small->feature.recordId &&
+                                   item.feature.objectClass == small->feature.objectClass;
+                        });
+                        if (existing == hits.end()) hits.insert(hits.begin(), *small);
+                        else std::rotate(hits.begin(), existing, existing + 1);
+                        return android_enc::pickMessage(request.id, hits);
                     }
-                }
-                if (found) {
-                    break;
                 }
             }
         }
-
-        if (!result) return "此处没有可拾取的海图要素";
-        const auto& feature = result->feature;
-        auto status = result->cellId + " · " + feature.objectClass + " #" +
-            std::to_string(feature.recordId);
-        if (const auto depth = feature.attribute("VALSOU"); !depth.empty()) {
-            status += " · 水深 " + std::string(depth) + " 米";
-        }
-        return status;
+        return android_enc::pickMessage(request.id, hits);
     }
 
     // 撤销旧会话，工作线程自行退绑定。样式重建时不等待在途重绘。
@@ -626,7 +606,6 @@ private:
         }
         incoming_.reset();
         front_.reset();
-        reference_.reset();
         surface_.discard(contextAlive);
         lastView_.reset();
         if (contextAlive) {
@@ -639,7 +618,7 @@ private:
     }
 
     const std::string catalogJson_;
-    enc::Catalog catalog_;
+    const enc::Catalog catalog_;
     const std::filesystem::path symbolsDirectory_;
     std::mutex workMutex_, renderMutex_, messageMutex_;
     std::condition_variable changed_;
@@ -651,14 +630,15 @@ private:
     std::optional<PickResult> pickResult_;
     std::optional<PublishedImage> ready_;
     std::optional<ChartBaseView> failedView_;
-    std::string loadFailure_, sessionFailure_, frameFailure_, latestMessage_, message_;
-    std::uint64_t nextSerial_ = 0;
+    std::string loadFailure_, sessionFailure_, frameFailure_, latestError_;
+    std::deque<std::string> messages_;
+    android_enc::Display display_;
+    std::uint64_t nextSerial_ = 0, firstDisplaySerial_ = 1;
     EGLContext context_ = EGL_NO_CONTEXT;
     GLint maxTextureSize_ = 0;
     EncSurface surface_;
     std::optional<PublishedImage> incoming_;
     std::optional<EncImage> front_;
-    std::optional<std::string> reference_;
     std::optional<ChartBaseView> lastView_;
     Clock::time_point lastMove_{}, lastPaint_{};
     enc::gl::OverlayRenderer markers_;
@@ -691,6 +671,7 @@ void reportFailure(const std::shared_ptr<NativeLayer>& layer, const char* detail
 extern "C" JNIEXPORT jlong JNICALL Java_com_mapboxenc_demo_NativeEnc_create(
     JNIEnv* env, jclass, jstring enc, jstring symbols, jstring dictionaries, jstring cache) {
     try {
+        initAndroidGlyphs(env);
         auto catalog = readCatalog(jniString(env, enc), jniString(env, dictionaries), jniString(env, cache));
         auto layer = std::make_shared<NativeLayer>(std::move(catalog), jniString(env, symbols));
         std::lock_guard lock(layersMutex);
@@ -709,6 +690,32 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_mapboxenc_demo_NativeEnc_catalog(
     JNIEnv* env, jclass, jlong handle) {
     const auto layer = nativeLayer(handle);
     return layer ? env->NewStringUTF(layer->catalogJson().c_str()) : nullptr;
+}
+
+// 只在选中目录项时计算该单元的有效覆盖边界，失效的会话返回空值。
+extern "C" JNIEXPORT jstring JNICALL Java_com_mapboxenc_demo_NativeEnc_coverage(
+    JNIEnv* env, jclass, jlong handle, jstring cellId) {
+    if (const auto layer = nativeLayer(handle)) {
+        try {
+            const auto lines = layer->coverage(jniString(env, cellId));
+            return lines.empty() ? nullptr : env->NewStringUTF(lines.c_str());
+        } catch (const std::exception& error) {
+            reportFailure(layer, error.what());
+        }
+    }
+    return nullptr;
+}
+
+// 界面一次提交当前所有选项，只有实际变化才使当前视口的离屏图像过期。
+extern "C" JNIEXPORT void JNICALL Java_com_mapboxenc_demo_NativeEnc_setDisplay(
+    JNIEnv* env, jclass, jlong handle, jstring json) {
+    if (const auto layer = nativeLayer(handle)) {
+        try {
+            layer->setDisplay(android_enc::parseDisplay(jniString(env, json)));
+        } catch (const std::exception& error) {
+            reportFailure(layer, error.what());
+        }
+    }
 }
 
 // Mapbox 在渲染线程首次登记图层时绑定其 EGL 上下文。
@@ -739,7 +746,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_mapboxenc_demo_NativeEnc_render(
     return -1;
 }
 
-// 读取并清空最近一次状态、点选或错误消息。
+// 从队首取出一条帧状态、点选或错误消息。
 extern "C" JNIEXPORT jstring JNICALL Java_com_mapboxenc_demo_NativeEnc_takeMessage(
     JNIEnv* env, jclass, jlong handle) {
     const auto layer = nativeLayer(handle);

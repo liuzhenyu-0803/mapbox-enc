@@ -55,7 +55,11 @@ internal class EncLayerHost(
                 controlPoints, pending?.id ?: 0L,
                 pending?.pixel?.x ?: Double.NaN, pending?.pixel?.y ?: Double.NaN,
             )
-            NativeEnc.takeMessage(current)?.let { message -> ui.post { if (!closed && shown) displayMessage(message) } }
+            // 同一次绘制可能同时完成选图与拾取，逐条投递，避免覆盖结果。
+            while (true) {
+                val message = NativeEnc.takeMessage(current) ?: break
+                ui.post { if (!closed && shown) displayMessage(message) }
+            }
             if (result > 0) queueRepaint(result.toLong())
             else if (pending != null) pick.compareAndSet(pending, null)
         }
@@ -90,12 +94,20 @@ internal class EncLayerHost(
         queueRepaint()
     }
 
-    /** 只保留最近一次点击，结果在下一张可查询的绘制帧返回。 */
-    fun requestPick(pixel: ScreenCoordinate): Boolean {
-        if (!shown || closed || pixel.x < 0.0 || pixel.y < 0.0) return false
-        pick.set(Pick(nextPick.incrementAndGet(), pixel))
+    /** 仅在设置变化时向工作线程提交新参数。 */
+    fun setDisplay(json: String) {
+        if (closed) return
+        withHandle { NativeEnc.setDisplay(it, json) }
         queueRepaint()
-        return true
+    }
+
+    /** 只保留最近一次点击，结果在下一张可查询的绘制帧返回。 */
+    fun requestPick(pixel: ScreenCoordinate): Long? {
+        if (!shown || closed || pixel.x < 0.0 || pixel.y < 0.0) return null
+        val id = nextPick.incrementAndGet()
+        pick.set(Pick(id, pixel))
+        queueRepaint()
+        return id
     }
 
     /** 屏幕点只属于点击时的相机，移动地图后不能在新视口重放旧点击。 */

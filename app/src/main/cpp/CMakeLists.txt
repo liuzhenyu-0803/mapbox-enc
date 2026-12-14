@@ -20,7 +20,8 @@ find_package(GDAL 3.10 CONFIG REQUIRED)
 set(ENC_BUILD_PC OFF CACHE BOOL "不构建 Qt 宿主" FORCE)
 add_subdirectory("${ENC_SDK_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/enc-sdk")
 
-add_library(enc_android SHARED native_enc.cpp enc_surface.cpp)
+add_library(enc_android SHARED native_enc.cpp enc_surface.cpp android_glyphs.cpp)
+target_include_directories(enc_android PRIVATE "${ENC_SDK_ROOT}/sdk/gl")
 target_compile_features(enc_android PRIVATE cxx_std_17)
 set_target_properties(enc_android PROPERTIES
     CXX_EXTENSIONS OFF
@@ -30,4 +31,4 @@ set_target_properties(enc_android PROPERTIES
 target_compile_options(enc_android PRIVATE -Wall -Wextra)
 # NDK r27 用显式链接选项保证 JNI 共享库的 ELF 段兼容 16 KB 页。
 target_link_options(enc_android PRIVATE "LINKER:-z,max-page-size=16384" "LINKER:--exclude-libs,ALL")
-target_link_libraries(enc_android PRIVATE enc_gl GDAL::GDAL EGL GLESv3 dl log)
+target_link_libraries(enc_android PRIVATE enc_gl GDAL::GDAL EGL GLESv3 jnigraphics dl log)

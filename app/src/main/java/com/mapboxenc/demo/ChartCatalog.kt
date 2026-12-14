@@ -26,15 +26,15 @@ internal data class ChartCell(
 ) {
     /** 沿用桌面 Demo 的六档航海用途名称。 */
     fun description(): String {
-        val use = listOf("用途未标明", "总览", "一般", "沿岸", "近岸", "港口", "靠泊")
+        val use = listOf("用途未标明", "总览", "一般航行", "沿岸", "进港", "港口", "靠泊")
             .getOrElse(usage) { "用途未标明" }
         val ratio = if (scale > 0) "1∶%,d".format(scale) else "比例尺未标明"
-        return "$id · $use · $ratio\n第 $edition 版 · 更新 $update"
+        return "航海用途  $use     编图比例尺  $ratio\n第 $edition 版     已应用更新号  $update"
     }
 }
 
 /** 图幅清单来自同一个 JNI 会话，和拼图使用同一份索引。 */
-internal data class ChartCatalog(val cells: List<ChartCell>, val errors: Int) {
+internal data class ChartCatalog(val cells: List<ChartCell>, val errors: Int, val issues: List<String>) {
     companion object {
         /** 读取原生目录摘要，不在界面线程访问图幅文件。 */
         fun parse(json: String): ChartCatalog {
@@ -48,7 +48,8 @@ internal data class ChartCatalog(val cells: List<ChartCell>, val errors: Int) {
                 ChartCell(row.getString("id"), row.getInt("usage"), row.getInt("scale"),
                     row.getInt("edition"), row.getInt("update"), bounds)
             }
-            return ChartCatalog(cells, result.getInt("errors"))
+            val issues = result.getJSONArray("issues")
+            return ChartCatalog(cells, result.getInt("errors"), List(issues.length()) { issues.getString(it) })
         }
     }
 }

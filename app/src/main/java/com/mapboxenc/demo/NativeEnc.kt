@@ -16,6 +16,12 @@ internal object NativeEnc {
     /** 获取已完成索引校验的图幅清单。 */
     @JvmStatic external fun catalog(handle: Long): String?
 
+    /** 按需生成一幅图的真实覆盖轮廓，含排除区。 */
+    @JvmStatic external fun coverage(handle: Long, cellId: String): String?
+
+    /** 一次提交图示与水深参数，后台绘制使用同一份快照。 */
+    @JvmStatic external fun setDisplay(handle: Long, json: String)
+
     /** 初始化当前 OpenGL 上下文的绘制资源。 */
     @JvmStatic external fun initialize(handle: Long)
 

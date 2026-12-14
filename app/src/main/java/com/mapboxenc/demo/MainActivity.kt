@@ -1,18 +1,14 @@
 // 演示 Mapbox 底图、S-57 海图叠加和已知坐标对位。
 package com.mapboxenc.demo
 
-import android.app.AlertDialog
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
 import android.util.DisplayMetrics
 import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -37,17 +33,32 @@ import com.mapbox.maps.extension.style.projection.generated.setProjection
 import com.mapbox.maps.extension.style.sources.addSource
 import com.mapbox.maps.extension.style.sources.generated.geoJsonSource
 import com.mapbox.maps.plugin.gestures.gestures
+import com.mapbox.maps.plugin.scalebar.scalebar
+import com.mapbox.maps.extension.style.layers.generated.lineLayer
+import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
 
-/** 首版海图叠加窗口。控制点圆环由 Mapbox 自己绘制。 */
+/** 平板海图工作区、图幅会话和 Mapbox 相机的唯一持有者。 */
 class MainActivity : ComponentActivity() {
     private lateinit var root: LinearLayout
-    private lateinit var panel: LinearLayout
-    private lateinit var status: TextView
-    private lateinit var showChart: CheckBox
-    private lateinit var showControls: CheckBox
-    private lateinit var openDirectory: Button
-    private lateinit var catalogButton: Button
+    private lateinit var workspace: ChartWorkspace
+    private lateinit var display: JSONObject
+    private var displayPanel: DisplayPanel? = null
+    private var frame: JSONObject? = null
+    private var chartShown = true
+    private var markersShown = false
+    private var selectedId: String? = null
+    private var pickId: Long? = null
+    private var pickPoint: Point? = null
+    private val outlines = Executors.newSingleThreadExecutor { Thread(it, "enc-outline") }
+    @Volatile private var outlineRequest = 0
+    private var previewing = false
+    private var savedCamera: CameraOptions? = null
+    private val physicalDpi by lazy {
+        val metrics = resources.displayMetrics
+        metrics.xdpi.toDouble().takeIf { it.isFinite() && it > 0 } ?: metrics.densityDpi.toDouble()
+    }
 
     private var mapView: MapView? = null
     private var host: EncLayerHost? = null
@@ -77,19 +88,12 @@ class MainActivity : ComponentActivity() {
             insets
         }
         setContentView(root)
-        panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-        }
-        root.addView(panel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        status = TextView(this).apply {
-            setTextColor(Color.rgb(25, 49, 65))
-            text = "准备本地海图…"
-            // 中文提示切换成英文要素编号时，字体行高会变小。保留一行中文的高度，避免点选后地图移位。
-            val unconstrained = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            measure(unconstrained, unconstrained)
-            minHeight = measuredHeight
+        display = savedInstanceState?.getString("display")?.let { JSONObject(it) } ?: initialDisplay()
+        chartShown = savedInstanceState?.getBoolean("shown", true) ?: true
+        markersShown = savedInstanceState?.getBoolean("markers", false) ?: false
+        selectedId = savedInstanceState?.getString("selected")
+        savedInstanceState?.getDoubleArray("camera")?.let {
+            savedCamera = CameraOptions.Builder().center(Point.fromLngLat(it[0], it[1])).zoom(it[2]).build()
         }
 
         val stored = getPreferences(MODE_PRIVATE).getString(TOKEN_KEY, "").orEmpty()
@@ -106,14 +110,27 @@ class MainActivity : ComponentActivity() {
                     result.getOrNull()?.let { releaseSession(it, null, false) }
                     return@runOnUiThread
                 }
-                completeCatalog(result, showExtent = saved != null && restored?.isSuccess == true)
+                completeCatalog(result, showExtent = savedCamera == null && saved != null && restored?.isSuccess == true)
             }
         }, "enc-assets").start()
+    }
+
+    /** 旋转屏幕时恢复图面及设置，不把测试值写成下次冷启动的默认值。 */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("display", display.toString())
+        outState.putBoolean("shown", chartShown)
+        outState.putBoolean("markers", markersShown)
+        outState.putString("selected", selectedId)
+        mapView?.mapboxMap?.cameraState?.let {
+            outState.putDoubleArray("camera", doubleArrayOf(it.center.longitude(), it.center.latitude(), it.zoom))
+        }
     }
 
     /** Mapbox 通过 Activity 生命周期解绑图层，再回收 JNI 会话。 */
     override fun onDestroy() {
         disposed = true
+        outlines.shutdownNow()
         super.onDestroy()
         session?.let { releaseSession(it, host, false) }
         session = null
@@ -143,81 +160,102 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        panel.addView(title)
-        panel.addView(description)
-        panel.addView(entry)
-        panel.addView(button)
-        panel.addView(status)
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            addView(title)
+            addView(description)
+            addView(entry)
+            addView(button)
+        })
     }
 
-    /** 初始化平面地图、显示控制和点击请求。 */
+    /** 单一 MapView 承载底图和海图，手势不经浮层转发。 */
     private fun openMap(token: String) {
         MapboxOptions.accessToken = token
-        panel.removeAllViews()
-        val view = MapView(this, MapInitOptions(this, cameraOptions = sampleCamera(), styleUri = null))
+        root.removeAllViews()
+        val view = MapView(this, MapInitOptions(this, cameraOptions = savedCamera ?: sampleCamera(), styleUri = null))
         mapView = view
-        root.addView(view, 0, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        workspace = ChartWorkspace(this, view, physicalDpi, ::showCatalog, ::showSettings, ::overview, ::clearPanel)
+        root.addView(workspace, MATCH, MATCH)
         view.gestures.updateSettings {
             rotateEnabled = false
             pitchEnabled = false
         }
-        // 点选使用 Mapbox 自己的投影还原视图像素，避免奇数高度或分数像素密度下重复投影。
-        view.gestures.addOnMapClickListener { point ->
-            host?.requestPick(view.mapboxMap.pixelForCoordinate(point)) == true
-        }
-        view.mapboxMap.subscribeCameraChanged { host?.cancelPick() }
+        view.scalebar.updateSettings { enabled = false }
+        view.gestures.addOnMapClickListener { query(it) }
+        view.gestures.addOnMapLongClickListener { query(it) }
+        view.mapboxMap.subscribeCameraChanged { if (!disposed) workspace.moved() }
         view.mapboxMap.subscribeMapLoadingError { failure ->
-            runOnUiThread { if (!disposed) status.text = "底图加载有误：${failure.message}" }
+            runOnUiThread { if (!disposed) workspace.notifyUser("底图加载有误：${failure.message}") }
         }
-
-        showChart = CheckBox(this).apply {
-            text = "海图"
-            isChecked = true
-            setOnCheckedChangeListener { _, checked ->
-                host?.setShown(checked)
-                updateControlLayer()
-                status.text = if (checked) "海图已显示" else "海图已隐藏"
-            }
-        }
-        showControls = CheckBox(this).apply {
-            text = "对位点"
-            setOnCheckedChangeListener { _, checked ->
-                host?.setControlPoints(checked)
-                updateControlLayer()
-            }
-        }
-        val center = Button(this).apply {
-            text = "回到样本"
-            setOnClickListener {
-                cameraRequest++
-                if (session?.imported != null) importCatalog(null)
-                else view.mapboxMap.setCamera(sampleCamera())
-            }
-        }
-        val options = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(showChart)
-            addView(showControls)
-            addView(center)
-        }
-        val catalogOptions = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        openDirectory = Button(this).apply {
-            text = "打开海图目录"
-            setOnClickListener { directoryPicker.launch(null) }
-        }
-        catalogButton = Button(this).apply {
-            text = "图幅目录"
-            setOnClickListener { showCatalog() }
-        }
-        catalogOptions.addView(openDirectory)
-        catalogOptions.addView(catalogButton)
-        panel.addView(options)
-        panel.addView(catalogOptions)
-        panel.addView(status)
-        updateCatalogControls()
+        updateHeader()
         loadStyle()
+    }
+
+    /** 使用 Mapbox 本身的逆投影配对屏幕像素与经纬度，保留最近一次请求。 */
+    private fun query(point: Point): Boolean {
+        val layer = host ?: return false
+        if (!chartShown) return false
+        val pixel = mapView?.mapboxMap?.pixelForCoordinate(point) ?: return false
+        workspace.dismiss()
+        pickId = layer.requestPick(pixel) ?: return false
+        pickPoint = point
+        workspace.mark(pixel)
+        return true
+    }
+
+    /** 切换浮层时不允许过时的拾取结果再次打开详情卡。 */
+    private fun clearPanel() {
+        host?.cancelPick()
+        pickId = null
+        pickPoint = null
+        displayPanel = null
+        if (previewing) outline(null)
+    }
+
+    /** 显示设置直接作用于当前会话，切换图幅不会重置。 */
+    private fun showSettings() {
+        val panel = DisplayPanel(this, display) {
+            host?.setDisplay(display.toString())
+        }
+        displayPanel = panel
+        val chart = toggle("显示海图", chartShown) {
+            chartShown = it
+            host?.setShown(it)
+            updateControlLayer()
+            updateHeader()
+        }
+        val controls = toggle("对位点", markersShown) {
+            markersShown = it
+            host?.setControlPoints(it)
+            updateControlLayer()
+        }
+        workspace.showDrawer(false, panel.content(chart, controls))
+        updateHeader()
+    }
+
+    /** 已发布图面和要素详情是两类独立消息，加载提示不会覆盖用户选中的要素。 */
+    private fun receive(message: String) {
+        if (!message.startsWith("{")) {
+            workspace.notifyUser(message)
+            return
+        }
+        val data = JSONObject(message)
+        when (data.getString("type")) {
+            "frame" -> {
+                frame = data
+                updateHeader()
+            }
+            "pick" -> {
+                val point = pickPoint ?: return
+                if (data.getLong("id") != pickId) return
+                pickId = null
+                val items = data.getJSONArray("items")
+                items.optJSONObject(0)?.optString("cellId")?.let { selectedId = it }
+                workspace.showFeature(point, items)
+            }
+        }
     }
 
     /** 上次成功导入的目录在应用私有空间，外部目录无需再次授权。 */
@@ -230,9 +268,9 @@ class MainActivity : ComponentActivity() {
     /** 在工作线程复制并验证目录。失败时仍可继续使用原来的图幅。 */
     private fun importCatalog(tree: Uri?) {
         if (loadingCatalog) return
+        workspace.dismiss()
         loadingCatalog = true
-        updateCatalogControls()
-        status.text = if (tree == null) "正在打开内置海图…" else "正在导入海图目录…"
+        updateHeader()
         Thread({
             var staged: File? = null
             val result = runCatching {
@@ -255,6 +293,7 @@ class MainActivity : ComponentActivity() {
     private fun completeCatalog(result: Result<ChartSession>, showExtent: Boolean) {
         loadingCatalog = false
         result.onSuccess { next ->
+            if (::workspace.isInitialized) workspace.dismiss()
             val previous = session
             val previousHost = host
             val style = mapView?.mapboxMap?.style
@@ -264,14 +303,15 @@ class MainActivity : ComponentActivity() {
             fitCatalogOnAttach = showExtent
             getPreferences(MODE_PRIVATE).edit().putString(CATALOG_KEY, next.imported?.name).apply()
             if (previous != null) releaseSession(previous, previousHost, previous.imported != next.imported)
-            val errors = next.catalog.errors
-            val warning = if (errors == 0) "" else " · $errors 个目录项有错误"
-            status.text = "已加载 ${next.catalog.cells.size} 幅海图$warning"
+            frame = null
+            if (previous != null || next.catalog.cells.none { it.id == selectedId }) {
+                selectedId = next.catalog.cells.singleOrNull()?.id
+            }
             attachLayerWhenReady()
         }.onFailure {
-            status.text = "海图目录打开失败：${it.message.orEmpty()}"
+            if (::workspace.isInitialized) workspace.notifyUser("海图目录打开失败：${it.message.orEmpty()}")
         }
-        updateCatalogControls()
+        updateHeader()
     }
 
     /** 旧会话停止读取后再清理应用私有的旧导入副本。 */
@@ -287,33 +327,63 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 更新目录计数，让当前目录在导入另一个目录期间仍可查看。 */
-    private fun updateCatalogControls() {
-        if (!::openDirectory.isInitialized) return
-        openDirectory.isEnabled = !loadingCatalog
-        val count = session?.catalog?.cells?.size
-        catalogButton.isEnabled = count != null
-        catalogButton.text = count?.let { "图幅目录 ($it)" } ?: "图幅目录"
+    /** 目录只表示可选图幅，当前参考图幅和等深线由合成帧决定。 */
+    private fun updateHeader() {
+        if (!::workspace.isInitialized) return
+        workspace.updateHeader(session?.catalog?.cells?.size ?: 0, loadingCatalog, chartShown,
+            frame?.optString("reference"), frame?.optBoolean("overzoom") == true)
+        displayPanel?.updateContours(frame?.optJSONArray("contours"), chartShown)
     }
 
-    /** 浏览清单时保持当前视口，按定位或全览才移动相机。 */
+    /** 打开目录后选中行只更新轮廓，定位按钮才收起目录并适配相机。 */
     private fun showCatalog() {
+        val catalog = CatalogPanel(this, session, selectedId, onSelect = {
+            selectedId = it.id
+            outline(it.id)
+        }, onLocate = {
+            workspace.dismiss()
+            locate(listOf(it))
+        })
+        workspace.showDrawer(true, catalog.content(open = {
+            directoryPicker.launch(null)
+        }, sample = {
+            workspace.dismiss()
+            cameraRequest++
+            selectedId = null
+            if (session?.imported != null || session == null) importCatalog(null)
+            else mapView?.mapboxMap?.setCamera(sampleCamera())
+        }))
+        outline(selectedId)
+    }
+
+    /** 覆盖线按需生成，迅速切换行时只允许最后一个结果上图。 */
+    private fun outline(cellId: String?) {
+        val request = ++outlineRequest
+        previewing = cellId != null
+        val style = mapView?.mapboxMap?.style ?: return
+        if (style.styleLayerExists(OUTLINE)) style.removeStyleLayer(OUTLINE)
+        if (style.styleSourceExists(OUTLINE)) style.removeStyleSource(OUTLINE)
         val current = session ?: return
-        val cells = current.catalog.cells
-        var selected = -1
-        val title = if (current.imported == null) "内置海图" else "已导入海图"
-        val warning = current.catalog.errors.takeIf { it > 0 }?.let { " · $it 项有错误" }.orEmpty()
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("$title · ${cells.size} 幅$warning")
-            .setSingleChoiceItems(cells.map(ChartCell::description).toTypedArray(), -1) { source, index ->
-                selected = index
-                (source as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = cells[index].bounds != null
+        if (cellId == null) return
+        outlines.execute {
+            if (request != outlineRequest) return@execute
+            val geometry = NativeEnc.coverage(current.handle, cellId) ?: return@execute
+            runOnUiThread {
+                if (disposed || request != outlineRequest || current !== session) return@runOnUiThread
+                val active = mapView?.mapboxMap?.style ?: return@runOnUiThread
+                active.addSource(geoJsonSource(OUTLINE) { data(geometry) })
+                active.addLayer(lineLayer(OUTLINE, OUTLINE) {
+                    lineColor(Color.rgb(172, 88, 12))
+                    lineWidth(2.0)
+                })
             }
-            .setPositiveButton("定位图幅") { _, _ -> cells.getOrNull(selected)?.let { locate(listOf(it)) } }
-            .setNeutralButton("全览") { _, _ -> locate(cells) }
-            .setNegativeButton("关闭", null)
-            .show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+        }
+    }
+
+    /** 全览取消手动选择，但保留用户当前的显示参数。 */
+    private fun overview() {
+        selectedId = null
+        session?.let { locate(it.catalog.cells) }
     }
 
     /** 按覆盖范围适配比例尺，地图仍按相机自动决定参考图幅。 */
@@ -327,7 +397,7 @@ class MainActivity : ComponentActivity() {
         )
         val request = ++cameraRequest
         val current = session
-        val padding = 24.0
+        val padding = dp(24).toDouble()
         view.mapboxMap.cameraForCoordinates(
             coordinates = corners,
             camera = CameraOptions.Builder().bearing(0.0).pitch(0.0).build(),
@@ -361,12 +431,15 @@ class MainActivity : ComponentActivity() {
         if (disposed || !styleLoaded) return
         val map = view.mapboxMap
         val style = map.style ?: return
-        val layer = host ?: createHost(view, current.handle).also { host = it }
+        val layer = host ?: createHost(view, current.handle).also {
+            host = it
+            it.setDisplay(display.toString())
+        }
         if (!style.styleLayerExists(ENC_LAYER)) {
             style.addLayer(CustomLayer(ENC_LAYER, layer))
         }
-        layer.setShown(showChart.isChecked)
-        layer.setControlPoints(showControls.isChecked)
+        layer.setShown(chartShown)
+        layer.setControlPoints(markersShown)
         updateControlLayer()
         map.triggerRepaint()
         if (fitCatalogOnAttach) {
@@ -378,7 +451,6 @@ class MainActivity : ComponentActivity() {
     /** 原生像素与设备物理密度分别传给海图投影和图示。 */
     private fun createHost(view: MapView, handle: Long): EncLayerHost {
         val metrics = resources.displayMetrics
-        val physicalDpi = metrics.xdpi.toDouble().takeIf { it.isFinite() && it > 0 } ?: metrics.densityDpi.toDouble()
         val realDisplay = DisplayMetrics()
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(realDisplay)
@@ -386,7 +458,7 @@ class MainActivity : ComponentActivity() {
         return EncLayerHost(
             handle, metrics.density.toDouble(), physicalDpi, screenWidthPx * 25.4 / physicalDpi,
             repaint = { if (!disposed) view.mapboxMap.triggerRepaint() },
-            displayMessage = { if (session?.handle == handle) status.text = it },
+            displayMessage = { if (!disposed && session?.handle == handle) receive(it) },
         )
     }
 
@@ -394,7 +466,7 @@ class MainActivity : ComponentActivity() {
     private fun updateControlLayer() {
         if (!styleLoaded) return
         val style = mapView?.mapboxMap?.style ?: return
-        val visible = host != null && showChart.isChecked && showControls.isChecked
+        val visible = host != null && chartShown && markersShown
         val exists = style.styleLayerExists(CONTROL_LAYER)
         if (!visible && exists) style.removeStyleLayer(CONTROL_LAYER)
         if (visible && !exists) {
@@ -426,6 +498,7 @@ class MainActivity : ComponentActivity() {
         const val TOKEN_KEY = "mapbox_public_token"
         const val CATALOG_KEY = "enc_import_directory"
         const val ENC_LAYER = "enc-overlay"
+        const val OUTLINE = "enc-cell-outline"
         const val CONTROL_SOURCE = "enc-control-points"
         const val CONTROL_LAYER = "enc-control-rings"
         val CONTROL_POINTS = listOf(
