@@ -32,8 +32,8 @@ internal object NativeEnc {
         pitch: Double,
         controlPoints: Boolean,
         pickId: Long,
-        pickLatitude: Double,
-        pickLongitude: Double,
+        pickX: Double,
+        pickY: Double,
     ): Int
 
     /** 取出本帧的准备状态或点选结果。 */

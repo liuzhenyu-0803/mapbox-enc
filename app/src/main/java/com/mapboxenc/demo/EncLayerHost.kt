@@ -3,7 +3,7 @@ package com.mapboxenc.demo
 
 import android.os.Handler
 import android.os.Looper
-import com.mapbox.geojson.Point
+import com.mapbox.maps.ScreenCoordinate
 import com.mapbox.maps.CustomLayerHost
 import com.mapbox.maps.CustomLayerRenderParameters
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,7 +22,7 @@ internal class EncLayerHost(
     private val gate = Any()
     private val ui = Handler(Looper.getMainLooper())
     /** 点击编号供后台海图线程区分同一点位上的重复查询。 */
-    private data class Pick(val id: Long, val point: Point)
+    private data class Pick(val id: Long, val pixel: ScreenCoordinate)
     private val nextPick = AtomicLong()
     private val pick = AtomicReference<Pick?>()
     private val repaintQueued = AtomicBoolean()
@@ -53,7 +53,7 @@ internal class EncLayerHost(
                 current, parameters.latitude, parameters.longitude, parameters.zoom,
                 pixelRatio, physicalDpi, displayWidthMm, parameters.bearing, parameters.pitch,
                 controlPoints, pending?.id ?: 0L,
-                pending?.point?.latitude() ?: Double.NaN, pending?.point?.longitude() ?: Double.NaN,
+                pending?.pixel?.x ?: Double.NaN, pending?.pixel?.y ?: Double.NaN,
             )
             NativeEnc.takeMessage(current)?.let { message -> ui.post { if (!closed && shown) displayMessage(message) } }
             if (result > 0) queueRepaint(result.toLong())
@@ -91,11 +91,16 @@ internal class EncLayerHost(
     }
 
     /** 只保留最近一次点击，结果在下一张可查询的绘制帧返回。 */
-    fun requestPick(point: Point): Boolean {
-        if (!shown || closed) return false
-        pick.set(Pick(nextPick.incrementAndGet(), point))
+    fun requestPick(pixel: ScreenCoordinate): Boolean {
+        if (!shown || closed || pixel.x < 0.0 || pixel.y < 0.0) return false
+        pick.set(Pick(nextPick.incrementAndGet(), pixel))
         queueRepaint()
         return true
+    }
+
+    /** 屏幕点只属于点击时的相机，移动地图后不能在新视口重放旧点击。 */
+    fun cancelPick() {
+        pick.set(null)
     }
 
     /** 停止旧图的重绘和点选，等待图层移除回调清理 GPU。 */

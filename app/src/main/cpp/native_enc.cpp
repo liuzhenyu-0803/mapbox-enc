@@ -179,10 +179,9 @@ struct Request {
 
 // 点选关联到真实合成的帧和界面请求，避免把过期结果返回给另一次点击。
 struct PickRequest {
-    ChartBaseView view;
     std::uint64_t frame;
     jlong id;
-    enc::GeoPoint point;
+    std::array<double, 2> pixel;
     double pixelRatio;
 };
 
@@ -245,7 +244,7 @@ public:
     // 只合成已就绪的纹理。返回复查间隔毫秒数，0 表示当前相机已经更新。
     int render(double latitude, double longitude, double zoom, double pixelRatio, double dpi,
                double displayWidthMm, double bearing, double pitch, bool markers,
-               jlong pickId, double pickLatitude, double pickLongitude) {
+               jlong pickId, double pickX, double pickY) {
         std::lock_guard lock(renderMutex_);
         if (context_ == EGL_NO_CONTEXT || eglGetCurrentContext() != context_) {
             throw std::runtime_error("海图绘制时 EGL 上下文已切换");
@@ -274,7 +273,8 @@ public:
         }
 
         const bool exact = front_ && front_->view == buffered;
-        const bool wantsPick = pickId != 0 && std::isfinite(pickLatitude) && std::isfinite(pickLongitude);
+        const bool wantsPick = pickId != 0 && pickX >= 0. && pickX < view->width &&
+                               pickY >= 0. && pickY < view->height;
         const bool canPick = exact && front_->serial == drawnSerial_.load();
         const double widthMm = displayWidthMm > 0. && std::isfinite(displayWidthMm)
             ? displayWidthMm : viewport[2] * 25.4 / dpi;
@@ -282,8 +282,13 @@ public:
         const bool refresh = !front_ || (!exact &&
             (now - lastMove_ >= 140ms || (!front_->covers(*view) && now - lastPaint_ >= 750ms)));
         if (refresh || (exact && wantsPick && !canPick)) requestFrame(buffered, dpi, widthMm);
+        // 精确合成时离屏纹理只多了对称留边。按 GL 像素中心采样，排除坐标往返的浮点误差。
+        const auto texel = [](double value, double extent, double padded) {
+            return (padded - extent) * .5 + std::min(std::floor(value + 1.e-3), extent - 1.) + .5;
+        };
         const bool pickPending = wantsPick && (!canPick || requestPick(
-            {buffered, front_->serial, pickId, {pickLongitude, pickLatitude}, pixelRatio}));
+            {front_->serial, pickId, {texel(pickX, view->width, buffered.width),
+                                      texel(pickY, view->height, buffered.height)}, pixelRatio}));
         return exact && !pickPending && !incoming_ ? 0 : 32;
     }
 
@@ -439,7 +444,7 @@ private:
                 if (picked->frame == drawnSerial_.load()) {
                     std::string message;
                     try {
-                        message = pick(*assets->quilt, picked->view, picked->point, picked->pixelRatio);
+                        message = pick(*assets->quilt, picked->pixel, picked->pixelRatio);
                     } catch (const std::exception& error) {
                         message = error.what();
                     }
@@ -555,15 +560,9 @@ private:
     }
 
     // 优先报告点选位置真实画出的对象。沉船等小符号允许少量触摸偏移。
-    std::string pick(const ChartQuiltLayer& quilt, const ChartBaseView& view,
-                     enc::GeoPoint position, double pixelRatio) const {
-        const auto pixel = screenPoint(view, position);
-        if (!pixel || (*pixel)[0] < 0. || (*pixel)[0] >= view.width ||
-            (*pixel)[1] < 0. || (*pixel)[1] >= view.height) {
-            return {};
-        }
-
-        const auto hits = quilt.featuresAt((*pixel)[0], (*pixel)[1]);
+    std::string pick(const ChartQuiltLayer& quilt, const std::array<double, 2>& pixel, double pixelRatio) const {
+        const auto [x, y] = pixel;
+        const auto hits = quilt.featuresAt(x, y);
         std::optional<enc::gl::QuiltFeature> result;
         if (!hits.empty()) {
             result = hits.front();
@@ -576,8 +575,8 @@ private:
             for (const double radius : {2., 4., 6.}) {
                 bool found = false;
                 for (const auto direction : directions) {
-                    const auto nearby = quilt.featuresAt((*pixel)[0] + direction[0] * radius * pixelRatio,
-                                                         (*pixel)[1] + direction[1] * radius * pixelRatio);
+                    const auto nearby = quilt.featuresAt(x + direction[0] * radius * pixelRatio,
+                                                         y + direction[1] * radius * pixelRatio);
                     const auto small = std::find_if(nearby.begin(), nearby.end(), [](const auto& item) {
                         return item.feature.objectClass == "WRECKS" ||
                                item.feature.objectClass == "OBSTRN" ||
@@ -724,15 +723,15 @@ extern "C" JNIEXPORT void JNICALL Java_com_mapboxenc_demo_NativeEnc_initialize(
     }
 }
 
-// 按本帧相机合成，同时转交界面发起的地理坐标查询。
+// 按本帧相机合成，同时转交界面发起的视图像素查询。
 extern "C" JNIEXPORT jint JNICALL Java_com_mapboxenc_demo_NativeEnc_render(
     JNIEnv*, jclass, jlong handle, jdouble latitude, jdouble longitude, jdouble zoom,
     jdouble pixelRatio, jdouble dpi, jdouble displayWidthMm, jdouble bearing, jdouble pitch,
-    jboolean markers, jlong pickId, jdouble pickLatitude, jdouble pickLongitude) {
+    jboolean markers, jlong pickId, jdouble pickX, jdouble pickY) {
     if (const auto layer = nativeLayer(handle)) {
         try {
             return layer->render(latitude, longitude, zoom, pixelRatio, dpi, displayWidthMm,
-                                 bearing, pitch, markers == JNI_TRUE, pickId, pickLatitude, pickLongitude);
+                                 bearing, pitch, markers == JNI_TRUE, pickId, pickX, pickY);
         } catch (const std::exception& error) {
             reportFailure(layer, error.what());
         }

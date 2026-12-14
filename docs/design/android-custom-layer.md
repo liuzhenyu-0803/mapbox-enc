@@ -31,4 +31,6 @@ Android 递归索引内置交换集或用户选择的目录。导入在后台把
 | `deinitialize` | 释放合成资源和已交付纹理，撤销工作会话。 |
 | `contextLost` | 撤销旧会话和纹理句柄，等下次初始化重建。已解码海图可继续使用。 |
 
-点选等待当前相机的海图画面就绪，由工作线程以对应离屏视口查询要素。第一轮用三个控制点和同一份样本复验投影、透明区和重建。样式注册及回调按对应的 Mapbox 版本核对。[Mapbox CustomLayerHost 接口](https://docs.mapbox.com/android/maps/api/latest/mapbox-maps-android/com.mapbox.maps/-custom-layer-host/)
+点选通过 Mapbox 的 `pixelForCoordinate` 取得地图左上角起算的像素。只有当前相机的离屏帧就绪后，才加上纹理的对称留边，将落点对齐像素中心，由工作线程查询该帧的实际笔迹。移动相机时取消待处理的屏幕点。状态提示至少保留一行中文的高度，以免显示要素编号时地图跟着移动。
+
+窄扇区显示依赖共享 enc SDK 的 `08c19d1` 或包含同一修复的版本。图幅归属、灯弧分层、颜色和跨幅点选由 SDK 负责。宿主仍只在 Mapbox 渲染回调合成已完成的纹理。[Mapbox CustomLayerHost 接口](https://docs.mapbox.com/android/maps/api/latest/mapbox-maps-android/com.mapbox.maps/-custom-layer-host/)

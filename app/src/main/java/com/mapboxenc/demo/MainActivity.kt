@@ -86,6 +86,10 @@ class MainActivity : ComponentActivity() {
         status = TextView(this).apply {
             setTextColor(Color.rgb(25, 49, 65))
             text = "准备本地海图…"
+            // 中文提示切换成英文要素编号时，字体行高会变小。保留一行中文的高度，避免点选后地图移位。
+            val unconstrained = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            measure(unconstrained, unconstrained)
+            minHeight = measuredHeight
         }
 
         val stored = getPreferences(MODE_PRIVATE).getString(TOKEN_KEY, "").orEmpty()
@@ -157,7 +161,11 @@ class MainActivity : ComponentActivity() {
             rotateEnabled = false
             pitchEnabled = false
         }
-        view.gestures.addOnMapClickListener { point -> host?.requestPick(point) == true }
+        // 点选使用 Mapbox 自己的投影还原视图像素，避免奇数高度或分数像素密度下重复投影。
+        view.gestures.addOnMapClickListener { point ->
+            host?.requestPick(view.mapboxMap.pixelForCoordinate(point)) == true
+        }
+        view.mapboxMap.subscribeCameraChanged { host?.cancelPick() }
         view.mapboxMap.subscribeMapLoadingError { failure ->
             runOnUiThread { if (!disposed) status.text = "底图加载有误：${failure.message}" }
         }
