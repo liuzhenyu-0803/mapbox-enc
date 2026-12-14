@@ -1,0 +1,12 @@
+# 构建、工具缓存、签名与开发机器配置
+/.gradle/
+/.gradle-user-home/
+/.kotlin/
+/.idea/
+/build/
+/app/build/
+/app/.cxx/
+/local.properties
+*.iml
+*.jks
+*.keystore

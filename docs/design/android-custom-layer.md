@@ -1,0 +1,34 @@
+# Mapbox Android 海图自定义图层
+
+## 首版目标
+
+在 Android Mapbox 底图中叠加本地 NOAA S-57 海图。使用桌面项目的巴尔的摩三幅验收样本 US3MD1AA、US5BALBA 和 US5BALBB，复用 `enc` 的读取、拼图和 GLES 绘制。采用平面 Mercator、正北向上、无倾斜和地形。海图图层覆盖底图的水陆面，图幅外及覆盖孔洞显示底图。[现有 SDK 的 Android 接入说明](../../../enc/docs/design/mapbox-android-layer.md)
+
+首版验证选用 Mapbox `com.mapbox.maps:android-ndk27:11.36.1` 的 OpenGL 后端、NDK r27d 和 `arm64-v8a`。在线底图使用 Mapbox Streets。Android 应用保留一个 `MapView` 和一套相机。Kotlin 通过 `CustomLayerHost` 接收图层回调，经 JNI 调用原生海图层。同一个 Mapbox 渲染目标承载底图和海图，样式设置图层顺序。[Mapbox 原生图层示例](https://docs.mapbox.com/android/maps/examples/native-custom-layer/) · [Android SDK 安装说明](https://docs.mapbox.com/android/maps/guides/install/)
+
+## 接入顺序
+
+1. **验证自定义图层回调与对位。** 样式加载后注册 `enc-overlay`。画三个互不共线的经纬度控制点，用 Mapbox 的屏幕投影作对照，检查平移、缩放和不同像素密度下的偏差。校准时使用活动 GL 视口、回调经纬度及缩放值，并实测 Mapbox 逻辑像素和帧缓冲物理像素的换算。经历样式重载和前后台切换，复核图层是否恢复。
+2. **接入海图数据和原生绘制。** Android CMake 通过显式的 `ENC_SDK_ROOT` 引入 `enc`，设置 `ENC_BUILD_PC=OFF`。JNI 共享库链接 `enc_gl` 及其传递依赖。为 Android 构建与 SDK 兼容的 GDAL，提供 S-57、PNG 和 GEOS，以及该构建所需的运行库。检查所有 arm64 原生库的依赖及 16 KB 对齐，随应用提供 S-57 字典、图示 XML 和图集。样本和缓存使用应用可读写的独立目录。[Android 16 KB 原生库要求](https://developer.android.com/guide/practices/page-sizes)
+3. **完成样本叠加验证。** 用 `northUpMercatorView` 生成相机视口。串行工作线程选图并用自己的 EGL 上下文生成带缓冲边缘的透明纹理。Mapbox 渲染回调按当前相机合成最近一张就绪纹理。用 US5BALBA 验证第 6 版、更新 3，图外保留底图，已知沉船 #352 经点选返回本单元和 3.1 米水深。之后再接入 Android 字形及测深图集。
+
+## 后台重绘与纹理交接
+
+大幅拖动移出纹理覆盖范围时可提前补画，视口停稳后按最终相机重绘。工作线程在 Mapbox 的 EGL 共享组中持有自己的上下文和离屏 FBO。Mapbox 用零超时栅栏检查收取新纹理，等待期间继续合成旧画面。一次提交一张新纹理，前台使用中的纹理在换帧前保持只读。[EGL 1.5 共享上下文](https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf) · [Android Media3 跨上下文纹理](https://developer.android.com/reference/androidx/media3/effect/GlTextureFrame#fenceSync)
+
+栅格瓦片适合缓存和分发固定影像。动态 S-57 瓦片化需要重新处理显示设置、符号跨瓦片及要素查询。当前方案可直接复用海图 SDK 的动态图示和点选。Mapbox 自定义栅格瓦片直接绘制回调也运行于其渲染线程。[Mapbox 栅格源](https://docs.mapbox.com/mapbox-gl-js/style-spec/sources/#raster) · [Mapbox 自定义栅格瓦片](https://docs.mapbox.com/android/maps/api/11.24.2/mapbox-maps-android/com.mapbox.maps/-custom-raster-source-tile-renderer/)
+
+## 海图目录
+
+Android 递归索引内置交换集或用户选择的目录。导入在后台把交换集复制到应用私有位置，完成校验后才替换图层，成功导入的目录在应用重启后继续使用。目录清单按 SDK 索引展示航海用途、编图比例尺和版本。用户在清单中明确选择定位或全览时调整相机。地图平移和缩放时由 SDK 自动选择相交图幅及参考尺度。[Android 系统目录选择器](https://developer.android.com/training/data-storage/shared/documents-files#grant-access-directory)
+
+## 图层生命周期
+
+| 回调 | 操作 |
+| --- | --- |
+| `initialize` | 以 Mapbox 当前 EGL 上下文创建共享工作上下文。 |
+| `render` | 合成后台完成的纹理，保留图幅外的底图像素和宿主剪裁。 |
+| `deinitialize` | 释放合成资源和已交付纹理，撤销工作会话。 |
+| `contextLost` | 撤销旧会话和纹理句柄，等下次初始化重建。已解码海图可继续使用。 |
+
+点选等待当前相机的海图画面就绪，由工作线程以对应离屏视口查询要素。第一轮用三个控制点和同一份样本复验投影、透明区和重建。样式注册及回调按对应的 Mapbox 版本核对。[Mapbox CustomLayerHost 接口](https://docs.mapbox.com/android/maps/api/latest/mapbox-maps-android/com.mapbox.maps/-custom-layer-host/)
